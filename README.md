@@ -173,7 +173,7 @@ active time   0.03s
 | Tool raises an exception | error result, the run goes on | `test_a_bug_in_a_tool_does_not_end_the_run` |
 | Path escape by `..`, absolute path or symlink | refused | `test_paths_cannot_leave_the_workspace`, `test_a_write_through_a_dangling_symlink_is_refused` |
 | Program not on the allowlist, shell syntax | refused; there is no shell | `test_commands_outside_the_allowlist_are_refused`, `test_there_is_no_shell` |
-| Command hangs or floods its output | process group is killed; output is cut | `test_a_timeout_kills_the_command_and_its_children`, `test_endless_output_is_killed` |
+| Command hangs or floods its output | process group is killed; output is cut | `test_a_timeout_kills_the_command_and_its_children`, `test_endless_output_is_killed`, `test_cleanup_does_not_wait_for_output_nobody_reads`, `test_a_detached_process_holding_the_output_open_cannot_block_the_time_limit` |
 | Risky call with nobody to ask | denied | `test_risky_calls_are_denied_when_nobody_can_answer` |
 | Instructions hidden in a file | arrive only as tool results and grant no permission | `test_instructions_in_a_file_grant_nothing` |
 | Secrets in tool calls or output | masked in the trace, best effort | `test_secrets_read_by_a_tool_do_not_reach_the_trace` |
@@ -208,7 +208,7 @@ So commands run at most once. The harness cannot know whether an interrupted com
 
 ## Tests and evals
 
-`uv run pytest` works offline: the tests block network connections, remove credentials from the environment and write only to temporary directories.
+`uv run pytest` works offline: the tests block network connections, remove credentials from the environment and write only to temporary directories. A hanging async test fails after 30 seconds with a traceback that shows the waiting `await`; any other hang ends the run after 60 seconds.
 
 `lta eval` runs four small tasks (fix a bug, count with sub-agents, summarize a file with an injected instruction, rename a constant). Graders look only at the final workspace, and a test confirms that each one fails an agent that merely claims success. With the fake, the result says that the harness works:
 
@@ -230,6 +230,7 @@ Only `lta eval --live` measures a model. No live results are included, because n
 - Checkpoints contain the full conversation, secrets included, because it has to be sent back unchanged. They are readable only by your user, in `~/.lta/runs`. Nothing deletes old runs.
 - Whatever a tool reads is sent to the model provider. Redaction applies to the trace only and catches known formats, not every secret.
 - The whole state is rewritten at each checkpoint. That is fine for conversations of a few megabytes, not for much larger ones.
+- A command is killed with its process group. A descendant that moved to its own session survives, although it can no longer block the harness.
 - Path checks have a race: a program running at the same moment could swap a directory for a symlink. Hard links to outside files are not detected.
 - File locks and process groups need POSIX, so there is no Windows support.
 

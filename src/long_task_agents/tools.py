@@ -6,11 +6,11 @@ import asyncio
 import os
 import shutil
 import signal
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import jsonschema
 
@@ -50,6 +50,25 @@ class Tool:
         validator = jsonschema.Draft202012Validator(self.definition()["input_schema"])
         if error := jsonschema.exceptions.best_match(validator.iter_errors(arguments)):
             raise ToolError(f"invalid input at {error.json_path}: {error.message[:500]}")
+
+
+@asynccontextmanager
+async def _output_pipe() -> AsyncIterator[tuple[asyncio.StreamReader, IO[bytes]]]:
+    """A pipe for command output that we can close at any time.
+
+    With asyncio's own PIPE, process.wait() on many Python versions also waits for the end of the output. That
+    never comes if we stop reading early, or while a detached descendant keeps the pipe open.
+    """
+    output_end, command_end = os.pipe()
+    reader = asyncio.StreamReader()
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(output_end, "rb", buffering=0)
+    )
+    with os.fdopen(command_end, "wb", buffering=0) as file:
+        try:
+            yield reader, file
+        finally:
+            transport.close()
 
 
 class Workspace:
@@ -170,43 +189,45 @@ class Workspace:
         path = os.pathsep.join(entries)
         return (None if "/" in name else shutil.which(name, path=path)), path
 
-    async def execute(self, argv: list[str] | tuple[str, ...]) -> tuple[int, str]:
+    async def execute(self, argv: Sequence[str]) -> tuple[int, str]:
         """Run argv without a shell. The environment is minimal, so credentials are not inherited."""
         program, path = self.find_program(argv[0])
         if not program:
             raise ToolError(f"program not found: {argv[0]}")
-        process = await asyncio.create_subprocess_exec(
-            program,
-            *argv[1:],
-            cwd=self.root,
-            env={
-                "PATH": path,
-                "HOME": str(self.root),
-                "LANG": "C.UTF-8",
-                # Python trusts a .pyc by source size and mtime in seconds, so a quick edit could be checked
-                # against stale bytecode.
-                "PYTHONDONTWRITEBYTECODE": "1",
-            },
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,  # own process group, so descendants can be killed too
-        )
-        output = bytearray()
-        try:
-            async with asyncio.timeout(self.config.command_seconds):
-                while chunk := await process.stdout.read(65536):
-                    output += chunk
-                    if len(output) > MAX_COMMAND_BYTES:
-                        raise ToolError(f"command killed: more than {MAX_COMMAND_BYTES} bytes of output")
-                code = await process.wait()
-        except TimeoutError:
-            text = self.clip(output.decode("utf-8", errors="replace"))
-            raise ToolError(f"command killed after {self.config.command_seconds:g}s\n{text}") from None
-        finally:
-            with suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-            await process.wait()
+        async with _output_pipe() as (reader, command_end):
+            process = await asyncio.create_subprocess_exec(
+                program,
+                *argv[1:],
+                cwd=self.root,
+                env={
+                    "PATH": path,
+                    "HOME": str(self.root),
+                    "LANG": "C.UTF-8",
+                    # Python trusts a .pyc by source size and mtime in seconds, so a quick edit could be
+                    # checked against stale bytecode.
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=command_end,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,  # own process group, so descendants can be killed too
+            )
+            command_end.close()  # only the command holds it now, so the output ends when the command does
+            output = bytearray()
+            try:
+                async with asyncio.timeout(self.config.command_seconds):
+                    while chunk := await reader.read(65536):
+                        output += chunk
+                        if len(output) > MAX_COMMAND_BYTES:
+                            raise ToolError(f"command killed: more than {MAX_COMMAND_BYTES} bytes of output")
+                    code = await process.wait()
+            except TimeoutError:
+                text = self.clip(output.decode("utf-8", errors="replace"))
+                raise ToolError(f"command killed after {self.config.command_seconds:g}s\n{text}") from None
+            finally:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
         return code, self.clip(output.decode("utf-8", errors="replace"))
 
     def clip(self, text: str) -> str:
