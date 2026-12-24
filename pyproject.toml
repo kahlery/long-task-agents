@@ -15,7 +15,7 @@ dependencies = [
 lta = "long_task_agents.cli:main"
 
 [dependency-groups]
-dev = ["anyio>=4", "pytest>=8", "ruff>=0.8"]  # anyio: its pytest plugin runs the async tests
+dev = ["anyio>=4", "pytest>=8", "pytest-timeout>=2.3", "ruff>=0.8"]  # anyio: its pytest plugin runs the async tests
 
 [build-system]
 requires = ["hatchling"]
@@ -26,6 +26,9 @@ packages = ["src/long_task_agents"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A hang ends the whole run with the stacks of all threads. The "signal" method could hang again in teardown.
+timeout = 60
+timeout_method = "thread"
 
 [tool.ruff]
 line-length = 110
