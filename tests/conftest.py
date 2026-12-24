@@ -1,3 +1,6 @@
+import asyncio
+import functools
+import inspect
 import socket
 from pathlib import Path
 
@@ -8,6 +11,21 @@ from long_task_agents.fake import ScriptedModel
 
 # A model with real prices, so budget tests work; the replies still come from a script.
 MODEL = "claude-opus-5-6"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pyfunc_call(pyfuncitem):
+    """Cancel a hanging async test, so the traceback shows the await it hangs in. The timeout in
+    pyproject.toml is the backstop, but it only sees the event loop waiting."""
+    test = pyfuncitem.obj
+    if inspect.iscoroutinefunction(test):
+
+        @functools.wraps(test)
+        async def limited(**arguments):
+            async with asyncio.timeout(30):
+                await test(**arguments)
+
+        pyfuncitem.obj = limited
 
 
 @pytest.fixture(autouse=True)
