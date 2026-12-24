@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import signal
 
 import pytest
 from conftest import results
@@ -191,6 +192,31 @@ async def test_endless_output_is_killed(harness, monkeypatch):
     monkeypatch.setattr("long_task_agents.tools.MAX_COMMAND_BYTES", 100_000)
     with pytest.raises(ToolError, match="bytes of output"):
         await space(harness, allow_commands=("yes",)).run_command(["yes"])
+
+
+async def test_cleanup_does_not_wait_for_output_nobody_reads(harness, monkeypatch):
+    """A killed command leaves output in the pipe and the reader paused, so end-of-file never arrives.
+    Waiting for it hung forever on Linux."""
+    monkeypatch.setattr("long_task_agents.tools.MAX_COMMAND_BYTES", 2_000_000)
+    harness.write("flood.py", "import os\nwhile True: os.write(1, b'x' * 1_000_000)\n")
+    async with asyncio.timeout(10):
+        with pytest.raises(ToolError, match="bytes of output"):
+            await space(harness, allow_commands=("python3",)).run_command(["python3", "flood.py"])
+
+
+async def test_a_detached_process_holding_the_output_open_cannot_block_the_time_limit(harness):
+    """A descendant in its own session survives the kill and keeps the pipe open."""
+    harness.write(
+        "detach.py",
+        "import subprocess\n"
+        "child = subprocess.Popen(['sleep', '60'], start_new_session=True)\n"
+        "print(child.pid, flush=True)\n",
+    )
+    guarded = space(harness, allow_commands=("python3",), command_seconds=1.0)
+    async with asyncio.timeout(10):
+        with pytest.raises(ToolError, match="killed after 1s") as error:
+            await guarded.run_command(["python3", "detach.py"])
+    os.kill(int(str(error.value).splitlines()[1]), signal.SIGKILL)
 
 
 # --- approval ---
